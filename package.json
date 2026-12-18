@@ -1,0 +1,17 @@
+{
+  "name": "personal-mail-site-poc",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "build": "tsc --outDir dist/server && if test -f .openai/hosting.json; then mkdir -p dist/.openai && cp .openai/hosting.json dist/.openai/hosting.json; fi",
+    "typecheck": "tsc --noEmit",
+    "test": "node test/mcp.test.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250401.0",
+    "typescript": "^5.9.3",
+    "wrangler": "^4.0.0"
+  }
+}
