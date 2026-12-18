@@ -10,6 +10,21 @@ const tool = {
     title, readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false,
   },
 };
+const listTitle = "List Fake Mail Test Events";
+const listTool = {
+  name: "list_mail_test_events",
+  title: listTitle,
+  description: "Read-only PoC tool that queries persisted fake mail test events from D1 in ascending ID order for silent cursor polling. Omit after_id to get the current latest ID baseline without replaying history.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      after_id: { type: "integer", minimum: 0 },
+      limit: { type: "integer", minimum: 1, maximum: 100, default: 20 },
+    },
+    additionalProperties: false,
+  },
+  annotations: { ...tool.annotations, title: listTitle },
+};
 const versions = ["2026-07-28", "2025-03-26", "2024-11-05"];
 const capabilities = { tools: { listChanged: false }, events: {} };
 const cors = {
@@ -90,22 +105,21 @@ async function remove(env: Env, id: string) {
   await db.prepare("DELETE FROM mcp_event_subscriptions WHERE subscription_id = ?").bind(id).run();
 }
 
-async function activeCount(env: Env) {
-  const db = await database(env);
+async function hasSubscriptionsTable(db: D1Database) {
+  return db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mcp_event_subscriptions'").first();
+}
+
+async function activeCount({ DB: db }: Env) {
   const now = new Date().toISOString();
   if (!db) return [...memory.values()].filter(sub => sub.expiresAt > now).length;
+  if (!await hasSubscriptionsTable(db)) return 0;
   return await db.prepare(`SELECT COUNT(*) AS total FROM mcp_event_subscriptions
     WHERE event_name = ? AND expires_at > ?`).bind(mailEvent.name, now).first<number>("total") ?? 0;
 }
 
-async function activeSubscriptions(env: Env) {
-  const db = await database(env);
+async function activeSubscriptions(db: D1Database) {
+  if (!await hasSubscriptionsTable(db)) return [];
   const now = new Date().toISOString();
-  if (!db) {
-    for (const [id, sub] of memory) if (sub.expiresAt <= now) memory.delete(id);
-    return [...memory.values()];
-  }
-  await db.prepare("DELETE FROM mcp_event_subscriptions WHERE expires_at <= ?").bind(now).run();
   const rows = await db.prepare(`SELECT subscription_id AS subscriptionId, callback_url AS callbackUrl,
     secret, expires_at AS expiresAt FROM mcp_event_subscriptions
     WHERE event_name = ? AND expires_at > ?`).bind(mailEvent.name, now).all<Subscription>();
@@ -173,14 +187,64 @@ async function verify(env: Env, sub: Subscription) {
   }
 }
 
-async function emit(env: Env) {
-  const subscriptions = await activeSubscriptions(env);
-  if (!subscriptions.length) {
-    return json({ ok: true, delivered: 0, message: "No active subscriptions", results: [] });
+const missingDB = "D1 database binding DB is required";
+type MailTestEvent = typeof eventData & { id: number; created_at: string };
+
+// Keep in sync with migrations/0001_create_mail_test_events.sql.
+const createEvents = `CREATE TABLE IF NOT EXISTS mail_test_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  idempotency_key TEXT UNIQUE,
+  subject TEXT NOT NULL,
+  marker TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);`;
+
+async function listEvents(db: D1Database, after: number | undefined, limit: number) {
+  if (after === undefined) {
+    const latest = await db.prepare("SELECT COALESCE(MAX(id), 0) AS latest_id FROM mail_test_events")
+      .first<number>("latest_id");
+    return { events: [], next_after_id: latest, has_more: false };
   }
-  const eventId = `evt_${crypto.randomUUID()}`;
+  const { results } = await db.prepare(`SELECT id, subject, marker, created_at FROM mail_test_events
+    WHERE id > ? ORDER BY id ASC LIMIT ?`).bind(after, limit + 1).all<MailTestEvent>();
+  const has_more = results.length > limit;
+  const events = has_more ? results.slice(0, limit) : results;
+  return { events, next_after_id: events.at(-1)?.id ?? after, has_more };
+}
+
+async function idempotencyKey(request: Request) {
+  let key: unknown = request.headers.get("Idempotency-Key") ?? undefined;
+  if (key === undefined && request.body && request.headers.get("Content-Type")?.includes("application/json")) {
+    const body: unknown = await request.json().catch(() => null);
+    if (!object(body)) return null;
+    key = body.idempotencyKey !== undefined ? body.idempotencyKey : body.idempotency_key;
+  }
+  if (key === undefined) return crypto.randomUUID();
+  if (typeof key !== "string") return null;
+  const trimmed = key.trim();
+  return trimmed.length <= 128 ? trimmed : null;
+}
+
+async function emit(request: Request, env: Env) {
+  const db = env.DB;
+  if (!db) return json({ ok: false, error: missingDB }, 500);
+  const key = await idempotencyKey(request);
+  if (!key) return json({ ok: false, error: "Invalid idempotency key" }, 400);
+
+  await db.prepare(createEvents).run();
+  const { meta } = await db.prepare(`INSERT OR IGNORE INTO mail_test_events
+    (idempotency_key, subject, marker, created_at) VALUES (?, ?, ?, ?)`)
+    .bind(key, eventData.subject, eventData.marker, new Date().toISOString()).run();
+  const event = await db.prepare(`SELECT id, subject, marker, created_at FROM mail_test_events
+    WHERE idempotency_key = ?`).bind(key).first<MailTestEvent>();
+  if (!event) return json({ ok: false, error: "Event persistence failed" }, 500);
+  const eventId = `evt_${event.id}`;
+  const result = { ok: true, deduplicated: meta.changes === 0, event, eventId, marker: event.marker };
+  if (result.deduplicated) return json({ ...result, delivered: 0, results: [] });
+
+  const subscriptions = await activeSubscriptions(db);
   const body = JSON.stringify({
-    eventId, name: mailEvent.name, timestamp: new Date().toISOString(), data: eventData, cursor: null,
+    eventId, name: mailEvent.name, timestamp: event.created_at, data: eventData, cursor: null,
   });
   const results = await Promise.all(subscriptions.map(async sub => {
     const { subscriptionId } = sub;
@@ -192,7 +256,7 @@ async function emit(env: Env) {
       return { subscriptionId, status: 0, ok: false };
     }
   }));
-  return json({ ok: true, eventId, marker: eventData.marker, delivered: results.filter(r => r.ok).length, results });
+  return json({ ...result, delivered: results.filter(r => r.ok).length, results });
 }
 
 async function dispatch(message: unknown, env: Env) {
@@ -211,7 +275,7 @@ async function dispatch(message: unknown, env: Env) {
       return success({
         protocolVersion: versions.find(v => v === params.protocolVersion) ?? versions[0],
         capabilities,
-        serverInfo: { name: service, version: "0.2.0" },
+        serverInfo: { name: service, version: "0.3.0" },
       });
     case "server/discover":
       return success({ supportedVersions: versions, capabilities });
@@ -243,18 +307,26 @@ async function dispatch(message: unknown, env: Env) {
       return success({ unsubscribed: true, subscriptionId });
     }
     case "tools/list":
-      return success({ tools: [tool] });
+      return success({ tools: [tool, listTool] });
     case "tools/call": {
-      if (params.name !== tool.name) return error(-32602, "Unknown tool", id);
-      const args = params.arguments;
-      if (args !== undefined && (!object(args) || Object.keys(args).length)) {
-        return error(-32602, "Invalid params", id);
-      }
-      return success({
-        content: [{ type: "text", text: JSON.stringify(mail) }],
-        structuredContent: mail,
+      const { arguments: args = {} } = params;
+      const invalid = () => error(-32602, "Invalid params", id);
+      if (!object(args)) return invalid();
+      const toolResult = (payload: unknown) => success({
+        content: [{ type: "text", text: JSON.stringify(payload) }],
+        structuredContent: payload,
         isError: false,
       });
+      if (params.name === tool.name) return Object.keys(args).length ? invalid() : toolResult(mail);
+      if (params.name !== listTool.name) return error(-32602, "Unknown tool", id);
+      const { after_id, limit = 20 } = args;
+      if (Object.keys(args).some(key => key !== "after_id" && key !== "limit") ||
+          (after_id !== undefined && (typeof after_id !== "number" || !Number.isSafeInteger(after_id) || after_id < 0)) ||
+          typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+        return invalid();
+      }
+      if (!env.DB) return error(-32002, missingDB, id);
+      return toolResult(await listEvents(env.DB, after_id, limit));
     }
     default:
       return error(-32601, "Method not found", id);
@@ -299,16 +371,16 @@ button:disabled{opacity:.6}pre{white-space:pre-wrap;overflow-wrap:anywhere}
 </style>
 <main><small>MCP · 只读测试 / READ ONLY</small>
 <h1>${service}</h1>
-<p>这是一个假数据验证项目。调用工具会返回一封固定的模拟邮件。</p>
+<p>这是一个假数据验证项目。两个只读工具分别提供固定样本和事件记录。</p>
 <dl><dt>MCP 端点</dt><dd><code>POST /mcp</code></dd>
-<dt>唯一只读工具</dt><dd><code>${tool.name}</code></dd>
-<dt>测试标记</dt><dd><code>${mail.marker}</code></dd></dl>
+<dt>固定样本</dt><dd><code>${tool.name}</code></dd>
+<dt>测试标记</dt><dd><code>${mail.marker}</code></dd>
+<dt>静默轮询</dt><dd><code>${listTool.name}</code></dd></dl>
 <p>只读工具不连接真实邮箱，不发起外部网络请求，不读取凭据，不发送邮件。</p>
-<p lang="en">Fake data only. One read-only tool returns a fixed sample.
-The tool makes no outbound network calls, reads no credentials and never accesses a mailbox or sends email.</p>
+<p lang="en">Fake data only. Read a fixed sample or poll saved events by ID.</p>
 <h2>MCP Events</h2>
 <p><code>${mailEvent.name}</code> · 当前有效订阅数 <strong>${count}</strong></p>
-<p>订阅时会保存回调地址和签名密钥。验证时发送挑战，点击下方按钮会向有效订阅发送模拟邮件事件。</p>
+<p>订阅时会保存回调地址和签名密钥。验证时发送挑战，每次点击先在 D1 保存一条模拟事件，再向有效订阅投递。</p>
 <button type="button">发送模拟新邮件事件 (${eventData.marker})</button>
 <pre aria-live="polite"></pre>
 <script>
@@ -318,10 +390,12 @@ button.onclick = async () => {
   button.disabled = true;
   output.textContent = "发送中…";
   try {
-    const response = await fetch("/test/emit-event", { method: "POST" });
+    const response = await fetch("/test/emit-event", {
+      method: "POST", headers: { "Idempotency-Key": crypto.randomUUID() },
+    });
     const result = await response.json();
     output.textContent = JSON.stringify(result, null, 2);
-    if (result.ok) document.querySelector("strong").textContent = result.results.length;
+    if (result.ok && !result.deduplicated) document.querySelector("strong").textContent = result.results.length;
   } catch {
     output.textContent = "发送失败，请稍后重试。";
   } finally {
@@ -335,7 +409,7 @@ export default {
   async fetch(request: Request, env: Env = {}): Promise<Response> {
     const path = new URL(request.url).pathname;
     if (path === "/mcp") return mcp(request, env);
-    if (request.method === "POST" && path === "/test/emit-event") return emit(env);
+    if (request.method === "POST" && path === "/test/emit-event") return emit(request, env);
     if (request.method === "GET" && path === "/health") {
       return json({ ok: true, service, mode: "fake-data-poc", storage: env.DB ? "d1" : "memory", activeSubscriptions: await activeCount(env) });
     }
