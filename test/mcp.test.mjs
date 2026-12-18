@@ -1,3 +1,5 @@
+import { createHmac, randomBytes } from "node:crypto";
+import { createServer as httpServer } from "node:http";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -17,7 +19,8 @@ async function start() {
   socket.close();
   await once(socket, "close");
   base = `http://${host}:${port}`;
-  child = spawn("npx", ["wrangler", "dev", "--port", String(port), "--ip", host], {
+  child = spawn("npx", ["wrangler", "dev", "--port", String(port), "--ip", host,
+    "--var", "ALLOW_LOCAL_WEBHOOK:true"], {
     detached: true, stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, WRANGLER_SEND_METRICS: "false", CHOKIDAR_USEPOLLING: process.env.CHOKIDAR_USEPOLLING ?? "1" },
   });
@@ -82,6 +85,104 @@ async function call(method, params, accept) {
   return body.result;
 }
 
+async function testWebhooks() {
+  const name = "mail.received_test";
+  const key = randomBytes(32);
+  const secret = "whsec_" + key.toString("base64");
+  const received = [];
+  const receiver = httpServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req.setEncoding("utf8")) raw += chunk;
+    const body = JSON.parse(raw);
+    received.push({ headers: req.headers, raw, body, method: req.method });
+    if (req.url === "/wrong") return res.end('{"challenge":"wrong"}');
+    if (req.url === "/plain") return res.end(" " + body.challenge + "\n");
+    res.end(JSON.stringify({ challenge: body.challenge }));
+  }).listen(0, host);
+  await once(receiver, "listening");
+  const url = `http://${host}:${receiver.address().port}`;
+  const emit = async () => {
+    const response = await request("/test/emit-event", { method: "POST" });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  let subscriptionId;
+  function signed(index, signingKey = key) {
+    const { headers, method, raw, body } = received[index];
+    const id = headers["webhook-id"];
+    const timestamp = headers["webhook-timestamp"];
+    assert.equal(method, "POST");
+    assert.equal(headers["content-type"], "application/json");
+    assert.equal(headers["x-mcp-subscription-id"], subscriptionId);
+    assert.ok(id);
+    assert.match(timestamp, /^\d+$/);
+    assert.ok(Math.abs(Date.now() / 1000 - Number(timestamp)) < 30);
+    const mac = createHmac("sha256", signingKey).update(`${id}.${timestamp}.${raw}`).digest("base64");
+    assert.equal(headers["webhook-signature"], "v1," + mac);
+    return body;
+  }
+  try {
+    await check("reject invalid subscription parameters before verification", async () => {
+      for (const overrides of [{ name: "other" }, { secret: "" }, { ttlMs: 0 }, { ttlMs: "1" },
+        { url: "http://example.com" }, { url: "https://[::1]" }, { url: "https://10.0.0.1" }]) {
+        const reply = await (await post(rpc("events/subscribe", { name, url, secret, ...overrides }))).json();
+        assert.equal(reply.error.code, -32602);
+      }
+      assert.equal(received.length, 0);
+    });
+    await check("events/subscribe verifies signed challenge", async () => {
+      const start = Date.now();
+      const sub = await call("events/subscribe", { name, delivery: { url, secret } });
+      subscriptionId = sub.subscriptionId;
+      assert.match(subscriptionId, /^sub_[a-f0-9-]{36}$/);
+      assert.deepEqual(Object.keys(sub).sort(), ["expiresAt", "subscriptionId"]);
+      const created = Date.parse(sub.expiresAt) - 86400000;
+      assert.ok(created >= start && created <= Date.now());
+      const body = signed(0);
+      assert.equal(body.type, "verification");
+      assert.match(body.challenge, /^[a-f0-9-]{36}$/);
+      assert.equal((await (await request("/health")).json()).activeSubscriptions, 1);
+    });
+    await check("events/subscribe rejects wrong challenge", async () => {
+      const result = await (await post(rpc("events/subscribe", { event: name, callback: url + "/wrong", secret }))).json();
+      assert.deepEqual(result.error, { code: -32001, message: "Callback verification failed" });
+      assert.equal(received.length, 2);
+    });
+    await check("emit signed fake event", async () => {
+      const result = await emit();
+      const { eventId } = result;
+      assert.match(eventId, /^evt_[a-f0-9-]{36}$/);
+      assert.deepEqual(result, { ok: true, eventId, marker: "DOT_EVENT_POC_V1", delivered: 1,
+        results: [{ subscriptionId, status: 200, ok: true }] });
+      assert.equal(received[2].headers["webhook-id"], eventId);
+      const body = signed(2);
+      assert.deepEqual(body, { eventId, name, timestamp: new Date(body.timestamp).toISOString(),
+        data: { marker: "DOT_EVENT_POC_V1", subject: "假邮件：实时事件触发测试" }, cursor: null });
+    });
+    const empty = { ok: true, delivered: 0, message: "No active subscriptions", results: [] };
+    await check("events/unsubscribe is idempotent and stops delivery", async () => {
+      for (let i = 0; i < 2; i++) {
+        assert.deepEqual(await call("events/unsubscribe", { subscriptionId }), { unsubscribed: true, subscriptionId });
+      }
+      assert.deepEqual(await emit(), empty);
+      assert.equal(received.length, 3);
+    });
+    await check("plain challenge, UTF-8 signing and expiry", async () => {
+      const rawKey = randomBytes(16).toString("hex") + "测试";
+      const sub = await call("events/subscribe", { event: name, delivery: { callback: url + "/plain" },
+        secret: rawKey, ttlMs: 50 });
+      subscriptionId = sub.subscriptionId;
+      signed(3, rawKey);
+      await delay(80);
+      assert.deepEqual(await emit(), empty);
+      assert.equal(received.length, 4);
+    });
+  } finally {
+    receiver.close();
+    receiver.closeAllConnections();
+  }
+}
+
 try {
   if (!base) await start();
   await check("GET /", async () => {
@@ -91,21 +192,43 @@ try {
     const html = await response.text();
     assert.match(html, /personal-mail-site-poc/);
     assert.match(html, /fake data/i);
+    assert.match(html, /发送模拟新邮件事件 \(DOT_EVENT_POC_V1\)/);
+    assert.ok(html.includes("/test/emit-event"));
   });
   await check("GET /health", async () => {
     const response = await request("/health");
     assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { ok: true, service: "personal-mail-site-poc", mode: "fake-data-poc" });
+    const health = await response.json();
+    assert.deepEqual(health, { ok: true, service: "personal-mail-site-poc", mode: "fake-data-poc",
+      storage: child ? "memory" : health.storage,
+      activeSubscriptions: child ? 0 : health.activeSubscriptions });
+    assert.ok(["memory", "d1"].includes(health.storage));
+    assert.ok(Number.isInteger(health.activeSubscriptions));
   });
   await check("initialize and version negotiation", async () => {
-    for (const protocolVersion of ["2025-03-26", "2024-11-05", "unsupported"]) {
+    for (const protocolVersion of ["2026-07-28", "2025-03-26", "2024-11-05", "unsupported"]) {
       const result = await call("initialize", {
         protocolVersion, capabilities: {}, clientInfo: { name: "test", version: "1" },
       });
-      assert.equal(result.protocolVersion, protocolVersion === "unsupported" ? "2025-03-26" : protocolVersion);
-      assert.deepEqual(result.serverInfo, { name: "personal-mail-site-poc", version: "0.1.0" });
-      assert.deepEqual(result.capabilities.tools, { listChanged: false });
+      assert.equal(result.protocolVersion, protocolVersion === "unsupported" ? "2026-07-28" : protocolVersion);
+      assert.deepEqual(result.serverInfo, { name: "personal-mail-site-poc", version: "0.2.0" });
+      assert.deepEqual(result.capabilities, { tools: { listChanged: false }, events: {} });
     }
+  });
+  await check("server/discover", async () => {
+    assert.deepEqual(await call("server/discover"), {
+      supportedVersions: ["2026-07-28", "2025-03-26", "2024-11-05"],
+      capabilities: { tools: { listChanged: false }, events: {} },
+    });
+  });
+  await check("events/list", async () => {
+    const { events } = await call("events/list");
+    assert.equal(events.length, 1);
+    assert.equal(events[0].name, "mail.received_test");
+    assert.deepEqual(events[0].inputSchema, { type: "object", properties: {}, additionalProperties: false });
+    assert.deepEqual(events[0].payloadSchema, { type: "object",
+      properties: { subject: { type: "string" }, marker: { type: "string" } },
+      required: ["subject", "marker"], additionalProperties: false });
   });
   await check("notifications/initialized", async () => {
     const response = await post({ jsonrpc: "2.0", method: "notifications/initialized" });
@@ -150,6 +273,7 @@ try {
     assert.equal(options.status, 204);
     assert.match(options.headers.get("access-control-allow-methods"), /POST/);
   });
+  if (child) await testWebhooks();
   console.log(`1..${count}`);
 } finally {
   await stop();
